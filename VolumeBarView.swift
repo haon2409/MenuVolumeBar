@@ -270,6 +270,11 @@ final class VolumeBarView: NSView {
     private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
     private var currentListeningDevice: AudioDeviceID = kAudioObjectUnknown
 
+    private struct AudioOutputDevice {
+        let id: AudioDeviceID
+        let name: String
+    }
+
     // MARK: - Initialization
 
     override init(frame frameRect: NSRect) {
@@ -916,6 +921,224 @@ final class VolumeBarView: NSView {
         )
 
         return status == noErr
+    }
+
+    // MARK: - Output Device Menu
+
+    override func rightMouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+
+        // Chỉ mở menu khi click vào knob, không phải bất kỳ vị trí nào trên thanh.
+        guard isPointInsideKnob(point) else { return }
+
+        showOutputDeviceMenu(event: event)
+    }
+
+    private func isPointInsideKnob(_ point: NSPoint) -> Bool {
+        let radius = max(1, circleRadius / 2)
+        let knobX = (volume / 100.0) * bounds.width
+        let knobCenterX = max(radius, min(bounds.width - radius, knobX))
+        let knobCenter = NSPoint(x: knobCenterX, y: bounds.height / 2)
+
+        let dx = point.x - knobCenter.x
+        let dy = point.y - knobCenter.y
+        return (dx * dx + dy * dy) <= (radius * radius)
+    }
+
+    private func showOutputDeviceMenu(event: NSEvent) {
+        let menu = NSMenu()
+
+        let currentDeviceID = getDefaultOutputDevice()
+        let devices = getAvailableOutputDevices()
+
+        if devices.isEmpty {
+            let item = NSMenuItem(
+                title: "Không có đầu ra âm thanh",
+                action: nil,
+                keyEquivalent: ""
+            )
+            item.isEnabled = false
+            menu.addItem(item)
+        } else {
+            for device in devices {
+                let item = NSMenuItem(
+                    title: device.name,
+                    action: #selector(selectOutputDevice(_:)),
+                    keyEquivalent: ""
+                )
+
+                item.target = self
+                item.representedObject = NSNumber(value: device.id)
+
+                if device.id == currentDeviceID {
+                    item.state = .on
+                }
+
+                menu.addItem(item)
+            }
+        }
+
+        menu.popUp(
+            positioning: nil,
+            at: event.locationInWindow,
+            in: self
+        )
+    }
+
+    private func getAvailableOutputDevices() -> [AudioOutputDevice] {
+        var size: UInt32 = 0
+
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        var status = AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size
+        )
+
+        guard status == noErr, size >= UInt32(MemoryLayout<AudioDeviceID>.size) else {
+            return []
+        }
+
+        let deviceCount = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = Array(
+            repeating: AudioDeviceID(0),
+            count: deviceCount
+        )
+
+        status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &deviceIDs
+        )
+
+        guard status == noErr else { return [] }
+
+        return deviceIDs.compactMap { deviceID in
+            guard deviceID != kAudioObjectUnknown,
+                  deviceHasOutputStreams(deviceID: deviceID),
+                  let name = getAudioDeviceName(deviceID: deviceID),
+                  !name.isEmpty
+            else {
+                return nil
+            }
+
+            return AudioOutputDevice(id: deviceID, name: name)
+        }
+        .sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private func deviceHasOutputStreams(deviceID: AudioDeviceID) -> Bool {
+        var size: UInt32 = 0
+
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        var status = AudioObjectGetPropertyDataSize(
+            deviceID,
+            &address,
+            0,
+            nil,
+            &size
+        )
+
+        guard status == noErr, size > 0 else { return false }
+
+        let bufferListPointer = UnsafeMutablePointer<AudioBufferList>.allocate(
+            capacity: Int(size)
+        )
+        defer {
+            bufferListPointer.deallocate()
+        }
+
+        status = AudioObjectGetPropertyData(
+            deviceID,
+            &address,
+            0,
+            nil,
+            &size,
+            bufferListPointer
+        )
+
+        guard status == noErr else { return false }
+
+        let bufferList = bufferListPointer.pointee
+        return bufferList.mNumberBuffers > 0
+    }
+
+    private func getAudioDeviceName(deviceID: AudioDeviceID) -> String? {
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        let status = withUnsafeMutablePointer(to: &name) { pointer in
+            AudioObjectGetPropertyData(
+                deviceID,
+                &address,
+                0,
+                nil,
+                &size,
+                pointer
+            )
+        }
+
+        guard status == noErr, let unmanagedName = name else {
+            return nil
+        }
+
+        return unmanagedName.takeUnretainedValue() as String
+    }
+
+    @objc private func selectOutputDevice(_ sender: NSMenuItem) {
+        guard let number = sender.representedObject as? NSNumber else { return }
+
+        let deviceID = AudioDeviceID(number.uint32Value)
+        setDefaultOutputDevice(deviceID: deviceID)
+    }
+
+    private func setDefaultOutputDevice(deviceID: AudioDeviceID) {
+        var mutableDeviceID = deviceID
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+
+        let status = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            size,
+            &mutableDeviceID
+        )
+
+        guard status == noErr else { return }
+
+        // Cập nhật ngay UI và listener của volume theo thiết bị mới.
+        refreshSystemAudioState()
+        updateVolumeListener()
     }
 
     override func mouseDown(with event: NSEvent) {
