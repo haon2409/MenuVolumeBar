@@ -3,7 +3,7 @@ import CoreAudio
 import AudioToolbox
 import IOKit
 
-// MARK: - AirPods Battery Monitor Service
+// MARK: - Bluetooth Device Battery Monitor Service
 
 final class AirPodsBatteryMonitor {
     static let shared = AirPodsBatteryMonitor()
@@ -27,28 +27,60 @@ final class AirPodsBatteryMonitor {
         timer = nil
     }
 
-    func fetchBatteryLevels() -> (left: Int?, right: Int?, case: Int?) {
-        print("🔍 [AirPodsMonitor] Bắt đầu đọc dữ liệu pin...")
+    // MARK: - CoreAudio Device Helper
+
+    func getCurrentOutputDeviceAddress() -> String? {
+        var deviceID = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &deviceID
+        )
+
+        guard status == noErr, deviceID != kAudioObjectUnknown else { return nil }
+
+        var uidAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        var uidSize = UInt32(MemoryLayout<CFString?>.size)
+        var deviceUID: CFString?
+
+        let uidStatus = AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, &deviceUID)
         
-        let jsonLevels = fetchBatteryFromSystemProfilerJSON()
-        if jsonLevels.left != nil || jsonLevels.right != nil || jsonLevels.case != nil {
-            print("✅ [AirPodsMonitor] Lấy pin thành công từ JSON: L:\(jsonLevels.left ?? -1)% R:\(jsonLevels.right ?? -1)% C:\(jsonLevels.case ?? -1)%")
-            return jsonLevels
-        } else {
-            print("⚠️ [AirPodsMonitor] JSON không có dữ liệu pin AirPods.")
+        guard uidStatus == noErr, let uid = deviceUID as String? else { return nil }
+
+        let components = uid.components(separatedBy: ":")
+        guard let rawAddress = components.first, rawAddress.contains("-") else {
+            return nil
         }
 
-        let textLevels = fetchBatteryFromSystemProfilerText()
-        if textLevels.left != nil || textLevels.right != nil || textLevels.case != nil {
-            print("✅ [AirPodsMonitor] Lấy pin thành công từ Text: L:\(textLevels.left ?? -1)% R:\(textLevels.right ?? -1)% C:\(textLevels.case ?? -1)%")
-            return textLevels
-        } else {
-            print("⚠️ [AirPodsMonitor] Text fallback không có dữ liệu.")
+        return rawAddress.replacingOccurrences(of: "-", with: ":").uppercased()
+    }
+
+    // MARK: - Battery Fetcher
+
+    func fetchBatteryLevels(for macAddress: String? = nil) -> (left: Int?, right: Int?, case: Int?) {
+        let address = macAddress ?? getCurrentOutputDeviceAddress()
+        
+        guard let targetAddress = address, !targetAddress.isEmpty else {
+            return (nil, nil, nil)
         }
 
-        let ioKitLevels = fetchBatteryFromIOKit()
-        print("ℹ️ [AirPodsMonitor] Kết quả từ IOKit: L:\(ioKitLevels.left ?? -1)% R:\(ioKitLevels.right ?? -1)% C:\(ioKitLevels.case ?? -1)%")
-        return ioKitLevels
+        return fetchBatteryFromSystemProfilerJSON(targetAddress: targetAddress)
     }
 
     private func fetchAndPublishBattery() {
@@ -62,7 +94,6 @@ final class AirPodsBatteryMonitor {
         } else if let right = levels.right {
             effectiveBattery = CGFloat(right)
         } else {
-            // Case battery is intentionally not used as earbud battery.
             effectiveBattery = nil
         }
 
@@ -71,9 +102,9 @@ final class AirPodsBatteryMonitor {
         }
     }
 
-    // MARK: - system_profiler JSON
+    // MARK: - system_profiler JSON Parsing
 
-    private func fetchBatteryFromSystemProfilerJSON() -> (left: Int?, right: Int?, case: Int?) {
+    private func fetchBatteryFromSystemProfilerJSON(targetAddress: String) -> (left: Int?, right: Int?, case: Int?) {
         let task = Process()
         let pipe = Pipe()
 
@@ -87,26 +118,20 @@ final class AirPodsBatteryMonitor {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
 
-            guard task.terminationStatus == 0 else {
-                print("❌ [JSON Error] Process thoát với status code: \(task.terminationStatus)")
+            guard task.terminationStatus == 0,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
                 return (nil, nil, nil)
             }
 
-            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                print("❌ [JSON Error] Không thể parse dữ liệu Data sang Dictionary.")
-                return (nil, nil, nil)
-            }
-
-            return findConnectedAirPodsBattery(in: root)
+            return findDeviceBatteryByAddress(targetAddress, in: root)
         } catch {
-            print("❌ [JSON Exception] Lỗi thực thi Process: \(error.localizedDescription)")
             return (nil, nil, nil)
         }
     }
 
-    private func findConnectedAirPodsBattery(in root: [String: Any]) -> (left: Int?, right: Int?, case: Int?) {
+    private func findDeviceBatteryByAddress(_ targetAddress: String, in root: [String: Any]) -> (left: Int?, right: Int?, case: Int?) {
         guard let bluetoothData = root["SPBluetoothDataType"] as? [[String: Any]] else {
-            print("❌ [Parse Error] Khung JSON thiếu key 'SPBluetoothDataType'")
             return (nil, nil, nil)
         }
 
@@ -118,15 +143,11 @@ final class AirPodsBatteryMonitor {
 
             for list in deviceLists.compactMap({ $0 }) {
                 for deviceEntry in list {
-                    for (deviceName, rawDevice) in deviceEntry {
-                        
-                        // In ra tên thiết bị tìm thấy để debug
-                        print("📱 [Found Device]: \(deviceName)")
-                        
-                        let matched = isAirPodsName(deviceName)
-                        print("   └─ Tên khớp AirPods? -> \(matched)")
-                        
-                        guard matched, let device = rawDevice as? [String: Any] else {
+                    for (_, rawDevice) in deviceEntry {
+                        guard let device = rawDevice as? [String: Any],
+                              let deviceAddress = device["device_address"] as? String,
+                              deviceAddress.uppercased() == targetAddress
+                        else {
                             continue
                         }
 
@@ -135,29 +156,23 @@ final class AirPodsBatteryMonitor {
                         let chargingCase = percentage(from: device["device_batteryLevelCase"]) ?? percentage(from: device["batteryLevelCase"])
                         let mainBattery = percentage(from: device["device_batteryLevel"]) ?? percentage(from: device["batteryLevel"])
 
-                        print("   └─ Dữ liệu đọc được -> L:\(String(describing: left)), R:\(String(describing: right)), Case:\(String(describing: chargingCase))")
-
                         if left != nil || right != nil || chargingCase != nil {
                             return (left, right, chargingCase)
-                        } else if mainBattery != nil {
-                            return (mainBattery, mainBattery, chargingCase)
+                        } else if let main = mainBattery {
+                            return (main, main, nil)
                         }
                     }
                 }
             }
         }
 
-        print("⚠️ [Parse Warning] Không tìm thấy thiết bị AirPods nào có thông tin pin.")
         return (nil, nil, nil)
     }
 
     private func percentage(from value: Any?) -> Int? {
         if let string = value as? String {
-            // Some versions report "85 %", strip non-digits
             let digits = string.filter { $0.isNumber }
-            guard let number = Int(digits), number >= 0, number <= 100 else {
-                return nil
-            }
+            guard let number = Int(digits), number >= 0, number <= 100 else { return nil }
             return number
         }
 
@@ -168,161 +183,31 @@ final class AirPodsBatteryMonitor {
 
         return nil
     }
-
-    private func isAirPodsName(_ name: String) -> Bool {
-        let lower = name.lowercased()
-        return lower.contains("airpods") ||
-               lower.contains("beats fit pro") ||
-               lower.contains("beats studio buds") ||
-               lower.contains("beats studio pro")
-    }
-
-    // MARK: - system_profiler text fallback
-
-    private func fetchBatteryFromSystemProfilerText() -> (left: Int?, right: Int?, case: Int?) {
-        let task = Process()
-        let pipe = Pipe()
-
-        task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
-        task.arguments = ["SPBluetoothDataType"]
-        task.standardOutput = pipe
-        task.standardError = FileHandle.nullDevice
-
-        do {
-            try task.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-
-            guard let output = String(data: data, encoding: .utf8) else {
-                return (nil, nil, nil)
-            }
-
-            var left: Int?
-            var right: Int?
-            var chargingCase: Int?
-            var inAirPodsBlock = false
-
-            for rawLine in output.components(separatedBy: .newlines) {
-                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                let lower = line.lowercased()
-
-                if isAirPodsName(lower) && !lower.contains("battery") {
-                    inAirPodsBlock = true
-                } else if inAirPodsBlock && (line.isEmpty || (!line.hasPrefix(" ") && !line.hasPrefix("\t") && !lower.contains("battery") && !lower.contains("level"))) {
-                    // Reset if we hit a blank line or a new device block
-                    // Basic heuristic, might need refinement based on exact output
-                }
-
-                guard inAirPodsBlock else { continue }
-
-                if lower.contains("left battery level") || lower.contains("battery level (left)"), let value = extractPercentage(from: line) {
-                    left = value
-                } else if lower.contains("right battery level") || lower.contains("battery level (right)"), let value = extractPercentage(from: line) {
-                    right = value
-                } else if lower.contains("case battery level") || lower.contains("battery level (case)"), let value = extractPercentage(from: line) {
-                    chargingCase = value
-                } else if lower.contains("battery level") && left == nil && right == nil, let value = extractPercentage(from: line) {
-                    // Catch-all if it doesn't specify left/right
-                    left = value
-                    right = value
-                }
-
-                if left != nil || right != nil {
-                    // Do not stop until the right/case lines have had a chance to be read.
-                }
-            }
-
-            return (left, right, chargingCase)
-        } catch {
-            return (nil, nil, nil)
-        }
-    }
-
-    private func extractPercentage(from string: String) -> Int? {
-        let parts = string.components(separatedBy: ":")
-        guard let last = parts.last else { return nil }
-        let digits = last.filter { $0.isNumber }
-        guard let value = Int(digits), value >= 0, value <= 100 else { return nil }
-        return value
-    }
-
-    // MARK: - IOKit fallback
-
-    private func fetchBatteryFromIOKit() -> (left: Int?, right: Int?, case: Int?) {
-        var iterator = io_iterator_t()
-        let matchingDict = IOServiceMatching("AppleDeviceManagementHIDEventService")
-
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, matchingDict, &iterator) == KERN_SUCCESS else {
-            return (nil, nil, nil)
-        }
-
-        defer { IOObjectRelease(iterator) }
-
-        var left: Int?
-        var right: Int?
-        var chargingCase: Int?
-
-        var object = IOIteratorNext(iterator)
-        while object != 0 {
-            defer {
-                IOObjectRelease(object)
-                object = IOIteratorNext(iterator)
-            }
-
-            let product = (IORegistryEntryCreateCFProperty(
-                object,
-                "Product" as CFString,
-                kCFAllocatorDefault,
-                0
-            )?.takeRetainedValue() as? String ?? "").lowercased()
-
-            guard isAirPodsName(product) else { continue }
-
-            guard let property = IORegistryEntryCreateCFProperty(
-                object,
-                "BatteryPercent" as CFString,
-                kCFAllocatorDefault,
-                0
-            )?.takeRetainedValue() else {
-                continue
-            }
-
-            if let dictionary = property as? NSDictionary {
-                left = left ?? batteryValue(in: dictionary, keys: ["BatteryPercentLeft", "Left"])
-                right = right ?? batteryValue(in: dictionary, keys: ["BatteryPercentRight", "Right"])
-                chargingCase = chargingCase ?? batteryValue(in: dictionary, keys: ["BatteryPercentCase", "Case"])
-            } else if let number = property as? NSNumber {
-                let value = number.intValue
-                if value >= 0 && value <= 100 {
-                    left = left ?? value
-                    right = right ?? value
-                }
-            }
-        }
-
-        return (left, right, chargingCase)
-    }
-
-    private func batteryValue(in dictionary: NSDictionary, keys: [String]) -> Int? {
-        for key in keys {
-            if let number = dictionary[key] as? NSNumber {
-                let value = number.intValue
-                if value >= 0 && value <= 100 { return value }
-            }
-            if let string = dictionary[key] as? String,
-               let value = Int(string),
-               value >= 0,
-               value <= 100 {
-                return value
-            }
-        }
-        return nil
-    }
 }
 
 // MARK: - VolumeBarView
 
 final class VolumeBarView: NSView {
+
+    // MARK: - Device Types for SF Symbols
+
+    private enum AudioDeviceType {
+        case builtInSpeaker
+        case airPodsPro      // Thêm AirPods Pro
+        case airPods
+        case headphones
+        case speaker
+        
+        var systemIconName: String {
+            switch self {
+            case .builtInSpeaker: return "laptopcomputer"
+            case .airPodsPro:     return "airpods.pro"       // 👈 Icon AirPods Pro chuẩn macOS
+            case .airPods:        return "airpods.gen3"      // Hoặc "airpods" cho AirPods thường
+            case .headphones:     return "headphones"
+            case .speaker:        return "speaker.wave.2.fill"
+            }
+        }
+    }
 
     // MARK: - Public State
 
@@ -345,7 +230,11 @@ final class VolumeBarView: NSView {
         }
     }
 
-    var currentDevice: String = "Unknown"
+    var currentDevice: String = "Unknown" {
+        didSet {
+            updateDeviceType()
+        }
+    }
     
     var batteryLevel: CGFloat? = nil {
         didSet {
@@ -370,6 +259,7 @@ final class VolumeBarView: NSView {
     private var maxDecibels: Float = 0.0
 
     private var isBuiltInOutputDevice = false
+    private var currentDeviceType: AudioDeviceType = .builtInSpeaker
     
     private var systemDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
@@ -389,10 +279,6 @@ final class VolumeBarView: NSView {
 
     private func setup() {
         wantsLayer = true
-
-        // Establish the output-device state first, then start battery monitoring.
-        // This avoids a startup race where the first battery callback arrives
-        // before isBuiltInOutputDevice has been determined.
         refreshSystemAudioState()
         setupListeners()
         setupBatteryMonitoring()
@@ -403,17 +289,6 @@ final class VolumeBarView: NSView {
             guard let self = self else { return }
 
             DispatchQueue.main.async {
-                // The current output device determines whether the knob should
-                // display the AirPods battery. The battery monitor itself only
-                // reports the connected AirPods battery.
-                
-                // Debugging print statement to check logic flow
-                #if DEBUG
-                print("--- Battery Update ---")
-                print("Received New Battery: \(String(describing: newBattery))")
-                print("isBuiltInOutputDevice: \(self.isBuiltInOutputDevice)")
-                #endif
-
                 if self.isBuiltInOutputDevice {
                     self.batteryLevel = nil
                 } else {
@@ -563,22 +438,55 @@ final class VolumeBarView: NSView {
             isMuted = false
             isBuiltInOutputDevice = false
             batteryLevel = nil
+            currentDeviceType = .builtInSpeaker
             return
         }
 
         updateOutputDeviceType(deviceID: deviceID)
         updateVolumeRange(deviceID: deviceID)
+        updateDeviceName(deviceID: deviceID)
+        updateDeviceType()
 
         let currentVolume = getSystemVolume(deviceID: deviceID)
         volume = CGFloat(currentVolume)
 
         isMuted = getSystemMuteState(deviceID: deviceID)
         
-        // Battery is updated exclusively by AirPodsBatteryMonitor.
-        // Do NOT read/write batteryLevel here: this method is called frequently
-        // by CoreAudio volume callbacks and could overwrite a valid battery value.
         if isBuiltInOutputDevice {
             batteryLevel = nil
+        }
+    }
+
+    private func updateDeviceName(deviceID: AudioDeviceID) {
+        var name: CFString = "" as CFString
+        var size = UInt32(MemoryLayout<CFString>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &name)
+        if status == noErr {
+            currentDevice = name as String
+        }
+    }
+
+    private func updateDeviceType() {
+        let lowerName = currentDevice.lowercased()
+        
+        if isBuiltInOutputDevice {
+            currentDeviceType = .builtInSpeaker
+        } else if lowerName.contains("airpods pro") {
+            currentDeviceType = .airPodsPro     // 👈 Nếu tên chứa "AirPods Pro"
+        } else if lowerName.contains("airpods max") {
+            currentDeviceType = .headphones     // Hoặc "airpods.max" trên macOS mới
+        } else if lowerName.contains("airpods") || lowerName.contains("beats") {
+            currentDeviceType = .airPods
+        } else if lowerName.contains("speaker") || lowerName.contains("jbl") || lowerName.contains("marshall") {
+            currentDeviceType = .speaker
+        } else {
+            currentDeviceType = .headphones
         }
     }
 
@@ -606,8 +514,6 @@ final class VolumeBarView: NSView {
             return
         }
 
-        // Expanded check to ensure we only consider true built-in speakers as internal
-        // Some software virtual devices might masquerade otherwise.
         isBuiltInOutputDevice = (transportType == kAudioDeviceTransportTypeBuiltIn)
     }
 
@@ -1035,6 +941,8 @@ final class VolumeBarView: NSView {
         volume = CGFloat(newVolume)
     }
 
+    // MARK: - Drawing
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
 
@@ -1099,13 +1007,12 @@ final class VolumeBarView: NSView {
             gradient.draw(in: circlePath, relativeCenterPosition: .zero)
         }
 
+        // 1. Ưu tiên vẽ nền tô màu fill pin (nếu có dữ liệu pin)
         if let battery = batteryLevel, !isBuiltInOutputDevice, battery >= 0, battery <= 100 {
             NSGraphicsContext.current?.saveGraphicsState()
 
-            // Giới hạn phần tô màu chỉ nằm gọn bên trong núm xoay (knob)
             circlePath.addClip()
 
-            // Đổi màu fill theo mức pin
             let batteryFillColor: NSColor
             if battery < 20 {
                 batteryFillColor = NSColor.systemRed.withAlphaComponent(0.92)
@@ -1117,7 +1024,6 @@ final class VolumeBarView: NSView {
 
             batteryFillColor.setFill()
 
-            // Tính chiều cao fill từ dưới lên trên theo % pin thực tế
             let fillHeight = max(0, min(circleRadius, circleRadius * (battery / 100.0)))
             let batteryRect = NSRect(
                 x: thumbRect.minX,
@@ -1128,11 +1034,10 @@ final class VolumeBarView: NSView {
             NSBezierPath(rect: batteryRect).fill()
 
             NSGraphicsContext.current?.restoreGraphicsState()
-            
-            // ĐÃ XÓA: Đoạn code vẽ văn bản `percentText` hiển thị số % pin
-        } else {
-            drawSpeakerIcon(centerX: circleCenterXDisplay, centerY: circleCenterY)
         }
+
+        // 2. Luôn luôn vẽ Icon thiết bị lên trên cùng (dù có pin hay không)
+        drawDeviceIcon(centerX: circleCenterXDisplay, centerY: circleCenterY)
 
         let borderColor = NSColor.black.withAlphaComponent(0.3)
         borderColor.setStroke()
@@ -1142,22 +1047,59 @@ final class VolumeBarView: NSView {
         NSGraphicsContext.current?.restoreGraphicsState()
     }
 
-    private func drawSpeakerIcon(centerX: CGFloat, centerY: CGFloat) {
-        guard let image = NSImage(named: "internal_speaker_icon") else { return }
+    private func drawDeviceIcon(centerX: CGFloat, centerY: CGFloat) {
+        let iconName = currentDeviceType.systemIconName
+        
+        // ✏️ 1. Tăng pointSize để SF Symbol render độ nét to hơn (Mới: 0.70)
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: circleRadius * 0.70, weight: .medium)
+        guard let symbolImage = NSImage(systemSymbolName: iconName, accessibilityDescription: nil)?
+                .withSymbolConfiguration(symbolConfig) else { return }
 
-        let imageSize = circleRadius * 0.8
+        // 2. Tính toán kích thước bảo toàn tỉ lệ gốc
+        let originalSize = symbolImage.size
+        
+        // ✏️ 3. Tăng maxDimension để cho phép icon chiếm nhiều diện tích hơn (Mới: 0.78)
+        let maxDimension = circleRadius * 0.78
+        let aspectRatio = originalSize.width / originalSize.height
+
+        var targetWidth: CGFloat
+        var targetHeight: CGFloat
+
+        if aspectRatio > 1.0 {
+            targetWidth = maxDimension
+            targetHeight = maxDimension / aspectRatio
+        } else {
+            targetHeight = maxDimension
+            targetWidth = maxDimension * aspectRatio
+        }
+
         let imageRect = NSRect(
-            x: centerX - imageSize / 2,
-            y: centerY - imageSize / 2,
-            width: imageSize,
-            height: imageSize
+            x: centerX - targetWidth / 2,
+            y: centerY - targetHeight / 2,
+            width: targetWidth,
+            height: targetHeight
         )
 
-        image.draw(
+        // 4. Tô màu icon
+        let tintColor = (isMuted || volume == 0)
+            ? NSColor.darkGray.withAlphaComponent(0.8)
+            : NSColor.black.withAlphaComponent(0.75)
+
+        NSGraphicsContext.current?.saveGraphicsState()
+        
+        let tintedImage = symbolImage.copy() as! NSImage
+        tintedImage.lockFocus()
+        tintColor.set()
+        NSRect(origin: .zero, size: tintedImage.size).fill(using: .sourceAtop)
+        tintedImage.unlockFocus()
+
+        tintedImage.draw(
             in: imageRect,
-            from: NSRect(origin: .zero, size: image.size),
+            from: NSRect(origin: .zero, size: tintedImage.size),
             operation: .sourceOver,
             fraction: 1.0
         )
+
+        NSGraphicsContext.current?.restoreGraphicsState()
     }
 }
