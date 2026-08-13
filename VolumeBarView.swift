@@ -84,21 +84,26 @@ final class AirPodsBatteryMonitor {
     }
 
     private func fetchAndPublishBattery() {
-        let levels = fetchBatteryLevels()
+        // Đẩy tác vụ gọi system_profiler xuống background thread để tránh block Main Thread
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let levels = self.fetchBatteryLevels()
 
-        let effectiveBattery: CGFloat?
-        if let left = levels.left, let right = levels.right {
-            effectiveBattery = CGFloat(min(left, right))
-        } else if let left = levels.left {
-            effectiveBattery = CGFloat(left)
-        } else if let right = levels.right {
-            effectiveBattery = CGFloat(right)
-        } else {
-            effectiveBattery = nil
-        }
+            let effectiveBattery: CGFloat?
+            if let left = levels.left, let right = levels.right {
+                effectiveBattery = CGFloat(min(left, right))
+            } else if let left = levels.left {
+                effectiveBattery = CGFloat(left)
+            } else if let right = levels.right {
+                effectiveBattery = CGFloat(right)
+            } else {
+                effectiveBattery = nil
+            }
 
-        DispatchQueue.main.async { [weak self] in
-            self?.onBatteryUpdate?(effectiveBattery)
+            // Trả kết quả về Main Thread để cập nhật UI
+            DispatchQueue.main.async {
+                self.onBatteryUpdate?(effectiveBattery)
+            }
         }
     }
 
@@ -193,7 +198,7 @@ final class VolumeBarView: NSView {
 
     private enum AudioDeviceType {
         case builtInSpeaker
-        case airPodsPro      // Thêm AirPods Pro
+        case airPodsPro
         case airPods
         case headphones
         case speaker
@@ -201,8 +206,8 @@ final class VolumeBarView: NSView {
         var systemIconName: String {
             switch self {
             case .builtInSpeaker: return "laptopcomputer"
-            case .airPodsPro:     return "airpods.pro"       // 👈 Icon AirPods Pro chuẩn macOS
-            case .airPods:        return "airpods.gen3"      // Hoặc "airpods" cho AirPods thường
+            case .airPodsPro:     return "airpods.pro"
+            case .airPods:        return "airpods.gen3"
             case .headphones:     return "headphones"
             case .speaker:        return "speaker.wave.2.fill"
             }
@@ -478,9 +483,9 @@ final class VolumeBarView: NSView {
         if isBuiltInOutputDevice {
             currentDeviceType = .builtInSpeaker
         } else if lowerName.contains("airpods pro") {
-            currentDeviceType = .airPodsPro     // 👈 Nếu tên chứa "AirPods Pro"
+            currentDeviceType = .airPodsPro
         } else if lowerName.contains("airpods max") {
-            currentDeviceType = .headphones     // Hoặc "airpods.max" trên macOS mới
+            currentDeviceType = .headphones
         } else if lowerName.contains("airpods") || lowerName.contains("beats") {
             currentDeviceType = .airPods
         } else if lowerName.contains("speaker") || lowerName.contains("jbl") || lowerName.contains("marshall") {
@@ -1007,7 +1012,6 @@ final class VolumeBarView: NSView {
             gradient.draw(in: circlePath, relativeCenterPosition: .zero)
         }
 
-        // 1. Ưu tiên vẽ nền tô màu fill pin (nếu có dữ liệu pin)
         if let battery = batteryLevel, !isBuiltInOutputDevice, battery >= 0, battery <= 100 {
             NSGraphicsContext.current?.saveGraphicsState()
 
@@ -1036,7 +1040,6 @@ final class VolumeBarView: NSView {
             NSGraphicsContext.current?.restoreGraphicsState()
         }
 
-        // 2. Luôn luôn vẽ Icon thiết bị lên trên cùng (dù có pin hay không)
         drawDeviceIcon(centerX: circleCenterXDisplay, centerY: circleCenterY)
 
         let borderColor = NSColor.black.withAlphaComponent(0.3)
@@ -1050,15 +1053,11 @@ final class VolumeBarView: NSView {
     private func drawDeviceIcon(centerX: CGFloat, centerY: CGFloat) {
         let iconName = currentDeviceType.systemIconName
         
-        // ✏️ 1. Tăng pointSize để SF Symbol render độ nét to hơn (Mới: 0.70)
         let symbolConfig = NSImage.SymbolConfiguration(pointSize: circleRadius * 0.70, weight: .medium)
         guard let symbolImage = NSImage(systemSymbolName: iconName, accessibilityDescription: nil)?
                 .withSymbolConfiguration(symbolConfig) else { return }
 
-        // 2. Tính toán kích thước bảo toàn tỉ lệ gốc
         let originalSize = symbolImage.size
-        
-        // ✏️ 3. Tăng maxDimension để cho phép icon chiếm nhiều diện tích hơn (Mới: 0.78)
         let maxDimension = circleRadius * 0.78
         let aspectRatio = originalSize.width / originalSize.height
 
@@ -1080,14 +1079,18 @@ final class VolumeBarView: NSView {
             height: targetHeight
         )
 
-        // 4. Tô màu icon
         let tintColor = (isMuted || volume == 0)
             ? NSColor.darkGray.withAlphaComponent(0.8)
             : NSColor.black.withAlphaComponent(0.75)
 
         NSGraphicsContext.current?.saveGraphicsState()
         
-        let tintedImage = symbolImage.copy() as! NSImage
+        // Sửa lỗi ép kiểu cứng (Force-cast)
+        guard let tintedImage = symbolImage.copy() as? NSImage else {
+            NSGraphicsContext.current?.restoreGraphicsState()
+            return
+        }
+        
         tintedImage.lockFocus()
         tintColor.set()
         NSRect(origin: .zero, size: tintedImage.size).fill(using: .sourceAtop)
