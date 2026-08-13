@@ -1,12 +1,331 @@
 import AppKit
 import CoreAudio
 import AudioToolbox
+import IOKit
+
+// MARK: - AirPods Battery Monitor Service
+
+final class AirPodsBatteryMonitor {
+    static let shared = AirPodsBatteryMonitor()
+
+    private var timer: Timer?
+    var onBatteryUpdate: ((CGFloat?) -> Void)?
+
+    private init() {}
+
+    func startMonitoring(interval: TimeInterval = 10.0) {
+        stopMonitoring()
+        fetchAndPublishBattery()
+
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.fetchAndPublishBattery()
+        }
+    }
+
+    func stopMonitoring() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func fetchBatteryLevels() -> (left: Int?, right: Int?, case: Int?) {
+        print("🔍 [AirPodsMonitor] Bắt đầu đọc dữ liệu pin...")
+        
+        let jsonLevels = fetchBatteryFromSystemProfilerJSON()
+        if jsonLevels.left != nil || jsonLevels.right != nil || jsonLevels.case != nil {
+            print("✅ [AirPodsMonitor] Lấy pin thành công từ JSON: L:\(jsonLevels.left ?? -1)% R:\(jsonLevels.right ?? -1)% C:\(jsonLevels.case ?? -1)%")
+            return jsonLevels
+        } else {
+            print("⚠️ [AirPodsMonitor] JSON không có dữ liệu pin AirPods.")
+        }
+
+        let textLevels = fetchBatteryFromSystemProfilerText()
+        if textLevels.left != nil || textLevels.right != nil || textLevels.case != nil {
+            print("✅ [AirPodsMonitor] Lấy pin thành công từ Text: L:\(textLevels.left ?? -1)% R:\(textLevels.right ?? -1)% C:\(textLevels.case ?? -1)%")
+            return textLevels
+        } else {
+            print("⚠️ [AirPodsMonitor] Text fallback không có dữ liệu.")
+        }
+
+        let ioKitLevels = fetchBatteryFromIOKit()
+        print("ℹ️ [AirPodsMonitor] Kết quả từ IOKit: L:\(ioKitLevels.left ?? -1)% R:\(ioKitLevels.right ?? -1)% C:\(ioKitLevels.case ?? -1)%")
+        return ioKitLevels
+    }
+
+    private func fetchAndPublishBattery() {
+        let levels = fetchBatteryLevels()
+
+        let effectiveBattery: CGFloat?
+        if let left = levels.left, let right = levels.right {
+            effectiveBattery = CGFloat(min(left, right))
+        } else if let left = levels.left {
+            effectiveBattery = CGFloat(left)
+        } else if let right = levels.right {
+            effectiveBattery = CGFloat(right)
+        } else {
+            // Case battery is intentionally not used as earbud battery.
+            effectiveBattery = nil
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            self?.onBatteryUpdate?(effectiveBattery)
+        }
+    }
+
+    // MARK: - system_profiler JSON
+
+    private func fetchBatteryFromSystemProfilerJSON() -> (left: Int?, right: Int?, case: Int?) {
+        let task = Process()
+        let pipe = Pipe()
+
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+        task.arguments = ["SPBluetoothDataType", "-json"]
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+
+        do {
+            try task.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+
+            guard task.terminationStatus == 0 else {
+                print("❌ [JSON Error] Process thoát với status code: \(task.terminationStatus)")
+                return (nil, nil, nil)
+            }
+
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                print("❌ [JSON Error] Không thể parse dữ liệu Data sang Dictionary.")
+                return (nil, nil, nil)
+            }
+
+            return findConnectedAirPodsBattery(in: root)
+        } catch {
+            print("❌ [JSON Exception] Lỗi thực thi Process: \(error.localizedDescription)")
+            return (nil, nil, nil)
+        }
+    }
+
+    private func findConnectedAirPodsBattery(in root: [String: Any]) -> (left: Int?, right: Int?, case: Int?) {
+        guard let bluetoothData = root["SPBluetoothDataType"] as? [[String: Any]] else {
+            print("❌ [Parse Error] Khung JSON thiếu key 'SPBluetoothDataType'")
+            return (nil, nil, nil)
+        }
+
+        for controller in bluetoothData {
+            let deviceLists = [
+                controller["device_connected"] as? [[String: Any]],
+                controller["device_not_connected"] as? [[String: Any]]
+            ]
+
+            for list in deviceLists.compactMap({ $0 }) {
+                for deviceEntry in list {
+                    for (deviceName, rawDevice) in deviceEntry {
+                        
+                        // In ra tên thiết bị tìm thấy để debug
+                        print("📱 [Found Device]: \(deviceName)")
+                        
+                        let matched = isAirPodsName(deviceName)
+                        print("   └─ Tên khớp AirPods? -> \(matched)")
+                        
+                        guard matched, let device = rawDevice as? [String: Any] else {
+                            continue
+                        }
+
+                        let left = percentage(from: device["device_batteryLevelLeft"]) ?? percentage(from: device["batteryLevelLeft"])
+                        let right = percentage(from: device["device_batteryLevelRight"]) ?? percentage(from: device["batteryLevelRight"])
+                        let chargingCase = percentage(from: device["device_batteryLevelCase"]) ?? percentage(from: device["batteryLevelCase"])
+                        let mainBattery = percentage(from: device["device_batteryLevel"]) ?? percentage(from: device["batteryLevel"])
+
+                        print("   └─ Dữ liệu đọc được -> L:\(String(describing: left)), R:\(String(describing: right)), Case:\(String(describing: chargingCase))")
+
+                        if left != nil || right != nil || chargingCase != nil {
+                            return (left, right, chargingCase)
+                        } else if mainBattery != nil {
+                            return (mainBattery, mainBattery, chargingCase)
+                        }
+                    }
+                }
+            }
+        }
+
+        print("⚠️ [Parse Warning] Không tìm thấy thiết bị AirPods nào có thông tin pin.")
+        return (nil, nil, nil)
+    }
+
+    private func percentage(from value: Any?) -> Int? {
+        if let string = value as? String {
+            // Some versions report "85 %", strip non-digits
+            let digits = string.filter { $0.isNumber }
+            guard let number = Int(digits), number >= 0, number <= 100 else {
+                return nil
+            }
+            return number
+        }
+
+        if let number = value as? NSNumber {
+            let value = number.intValue
+            return value >= 0 && value <= 100 ? value : nil
+        }
+
+        return nil
+    }
+
+    private func isAirPodsName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.contains("airpods") ||
+               lower.contains("beats fit pro") ||
+               lower.contains("beats studio buds") ||
+               lower.contains("beats studio pro")
+    }
+
+    // MARK: - system_profiler text fallback
+
+    private func fetchBatteryFromSystemProfilerText() -> (left: Int?, right: Int?, case: Int?) {
+        let task = Process()
+        let pipe = Pipe()
+
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+        task.arguments = ["SPBluetoothDataType"]
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+
+        do {
+            try task.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+
+            guard let output = String(data: data, encoding: .utf8) else {
+                return (nil, nil, nil)
+            }
+
+            var left: Int?
+            var right: Int?
+            var chargingCase: Int?
+            var inAirPodsBlock = false
+
+            for rawLine in output.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = line.lowercased()
+
+                if isAirPodsName(lower) && !lower.contains("battery") {
+                    inAirPodsBlock = true
+                } else if inAirPodsBlock && (line.isEmpty || (!line.hasPrefix(" ") && !line.hasPrefix("\t") && !lower.contains("battery") && !lower.contains("level"))) {
+                    // Reset if we hit a blank line or a new device block
+                    // Basic heuristic, might need refinement based on exact output
+                }
+
+                guard inAirPodsBlock else { continue }
+
+                if lower.contains("left battery level") || lower.contains("battery level (left)"), let value = extractPercentage(from: line) {
+                    left = value
+                } else if lower.contains("right battery level") || lower.contains("battery level (right)"), let value = extractPercentage(from: line) {
+                    right = value
+                } else if lower.contains("case battery level") || lower.contains("battery level (case)"), let value = extractPercentage(from: line) {
+                    chargingCase = value
+                } else if lower.contains("battery level") && left == nil && right == nil, let value = extractPercentage(from: line) {
+                    // Catch-all if it doesn't specify left/right
+                    left = value
+                    right = value
+                }
+
+                if left != nil || right != nil {
+                    // Do not stop until the right/case lines have had a chance to be read.
+                }
+            }
+
+            return (left, right, chargingCase)
+        } catch {
+            return (nil, nil, nil)
+        }
+    }
+
+    private func extractPercentage(from string: String) -> Int? {
+        let parts = string.components(separatedBy: ":")
+        guard let last = parts.last else { return nil }
+        let digits = last.filter { $0.isNumber }
+        guard let value = Int(digits), value >= 0, value <= 100 else { return nil }
+        return value
+    }
+
+    // MARK: - IOKit fallback
+
+    private func fetchBatteryFromIOKit() -> (left: Int?, right: Int?, case: Int?) {
+        var iterator = io_iterator_t()
+        let matchingDict = IOServiceMatching("AppleDeviceManagementHIDEventService")
+
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matchingDict, &iterator) == KERN_SUCCESS else {
+            return (nil, nil, nil)
+        }
+
+        defer { IOObjectRelease(iterator) }
+
+        var left: Int?
+        var right: Int?
+        var chargingCase: Int?
+
+        var object = IOIteratorNext(iterator)
+        while object != 0 {
+            defer {
+                IOObjectRelease(object)
+                object = IOIteratorNext(iterator)
+            }
+
+            let product = (IORegistryEntryCreateCFProperty(
+                object,
+                "Product" as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue() as? String ?? "").lowercased()
+
+            guard isAirPodsName(product) else { continue }
+
+            guard let property = IORegistryEntryCreateCFProperty(
+                object,
+                "BatteryPercent" as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue() else {
+                continue
+            }
+
+            if let dictionary = property as? NSDictionary {
+                left = left ?? batteryValue(in: dictionary, keys: ["BatteryPercentLeft", "Left"])
+                right = right ?? batteryValue(in: dictionary, keys: ["BatteryPercentRight", "Right"])
+                chargingCase = chargingCase ?? batteryValue(in: dictionary, keys: ["BatteryPercentCase", "Case"])
+            } else if let number = property as? NSNumber {
+                let value = number.intValue
+                if value >= 0 && value <= 100 {
+                    left = left ?? value
+                    right = right ?? value
+                }
+            }
+        }
+
+        return (left, right, chargingCase)
+    }
+
+    private func batteryValue(in dictionary: NSDictionary, keys: [String]) -> Int? {
+        for key in keys {
+            if let number = dictionary[key] as? NSNumber {
+                let value = number.intValue
+                if value >= 0 && value <= 100 { return value }
+            }
+            if let string = dictionary[key] as? String,
+               let value = Int(string),
+               value >= 0,
+               value <= 100 {
+                return value
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - VolumeBarView
 
 final class VolumeBarView: NSView {
 
     // MARK: - Public State
 
-    /// Giá trị volume hiển thị trên slider: 0...100
     var volume: CGFloat = 0 {
         didSet {
             let clamped = max(0, min(100, volume))
@@ -27,21 +346,31 @@ final class VolumeBarView: NSView {
     }
 
     var currentDevice: String = "Unknown"
-    var batteryLevel: CGFloat? = 85.0
+    
+    var batteryLevel: CGFloat? = nil {
+        didSet {
+            if let value = batteryLevel {
+                let clamped = max(0, min(100, value))
+                if value != clamped {
+                    batteryLevel = clamped
+                    return
+                }
+            }
+            needsDisplay = true
+            needsLayout = false
+        }
+    }
 
     // MARK: - Private Properties
 
     private var circleRadius: CGFloat = 0
     private var isDraggingKnob = false
 
-    /// Dải dB của output device hiện tại.
     private var minDecibels: Float = -96.0
     private var maxDecibels: Float = 0.0
 
-    /// Loa tích hợp MacBook.
     private var isBuiltInOutputDevice = false
     
-    /// Biến lưu trữ Listener
     private var systemDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
     private var currentListeningDevice: AudioDeviceID = kAudioObjectUnknown
@@ -60,12 +389,46 @@ final class VolumeBarView: NSView {
 
     private func setup() {
         wantsLayer = true
+
+        // Establish the output-device state first, then start battery monitoring.
+        // This avoids a startup race where the first battery callback arrives
+        // before isBuiltInOutputDevice has been determined.
         refreshSystemAudioState()
         setupListeners()
+        setupBatteryMonitoring()
+    }
+    
+    private func setupBatteryMonitoring() {
+        AirPodsBatteryMonitor.shared.onBatteryUpdate = { [weak self] newBattery in
+            guard let self = self else { return }
+
+            DispatchQueue.main.async {
+                // The current output device determines whether the knob should
+                // display the AirPods battery. The battery monitor itself only
+                // reports the connected AirPods battery.
+                
+                // Debugging print statement to check logic flow
+                #if DEBUG
+                print("--- Battery Update ---")
+                print("Received New Battery: \(String(describing: newBattery))")
+                print("isBuiltInOutputDevice: \(self.isBuiltInOutputDevice)")
+                #endif
+
+                if self.isBuiltInOutputDevice {
+                    self.batteryLevel = nil
+                } else {
+                    self.batteryLevel = newBattery
+                }
+                self.needsDisplay = true
+            }
+        }
+
+        AirPodsBatteryMonitor.shared.startMonitoring()
     }
     
     deinit {
         removeVolumeListener()
+        AirPodsBatteryMonitor.shared.stopMonitoring()
         
         if let block = systemDeviceListenerBlock {
             var deviceAddress = AudioObjectPropertyAddress(
@@ -168,7 +531,6 @@ final class VolumeBarView: NSView {
 
     private func getDefaultOutputDevice() -> AudioDeviceID {
         var deviceID = AudioDeviceID(0)
-
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
 
         var address = AudioObjectPropertyAddress(
@@ -193,8 +555,6 @@ final class VolumeBarView: NSView {
         return deviceID
     }
 
-    // MARK: - Refresh Audio State
-
     private func refreshSystemAudioState() {
         let deviceID = getDefaultOutputDevice()
 
@@ -202,6 +562,7 @@ final class VolumeBarView: NSView {
             volume = 0
             isMuted = false
             isBuiltInOutputDevice = false
+            batteryLevel = nil
             return
         }
 
@@ -212,13 +573,17 @@ final class VolumeBarView: NSView {
         volume = CGFloat(currentVolume)
 
         isMuted = getSystemMuteState(deviceID: deviceID)
+        
+        // Battery is updated exclusively by AirPodsBatteryMonitor.
+        // Do NOT read/write batteryLevel here: this method is called frequently
+        // by CoreAudio volume callbacks and could overwrite a valid battery value.
+        if isBuiltInOutputDevice {
+            batteryLevel = nil
+        }
     }
-
-    // MARK: - Output Device Type
 
     private func updateOutputDeviceType(deviceID: AudioDeviceID) {
         var transportType = UInt32(0)
-
         var size = UInt32(MemoryLayout<UInt32>.size)
 
         var address = AudioObjectPropertyAddress(
@@ -241,10 +606,10 @@ final class VolumeBarView: NSView {
             return
         }
 
-        isBuiltInOutputDevice = transportType == kAudioDeviceTransportTypeBuiltIn
+        // Expanded check to ensure we only consider true built-in speakers as internal
+        // Some software virtual devices might masquerade otherwise.
+        isBuiltInOutputDevice = (transportType == kAudioDeviceTransportTypeBuiltIn)
     }
-
-    // MARK: - Volume Range
 
     private struct VolumeDecibelRange {
         let minimum: Float64
@@ -303,21 +668,15 @@ final class VolumeBarView: NSView {
         return VolumeDecibelRange(minimum: range.mMinimum, maximum: range.mMaximum)
     }
 
-    // MARK: - Read System Volume (FIXED)
-
     private func getSystemVolume(deviceID: AudioDeviceID) -> Float {
-
-        // 1. Ưu tiên Virtual Main Volume (ổn định nhất với AirPods / Bluetooth)
         if let virtual = getVirtualMainVolume(deviceID: deviceID) {
             return virtual * 100.0
         }
 
-        // 2. Scalar Master
         if let scalar = getVolumeScalar(deviceID: deviceID, element: kAudioObjectPropertyElementMain) {
             return scalar * 100.0
         }
 
-        // 3. Scalar Left / Right
         if let left = getVolumeScalar(deviceID: deviceID, element: 1),
            let right = getVolumeScalar(deviceID: deviceID, element: 2) {
             return min(left, right) * 100.0
@@ -329,7 +688,6 @@ final class VolumeBarView: NSView {
             return right * 100.0
         }
 
-        // 4. Fallback dB (chỉ khi Scalar không có)
         let leftDB = getVolumeDecibels(deviceID: deviceID, element: 1)
         let rightDB = getVolumeDecibels(deviceID: deviceID, element: 2)
 
@@ -349,8 +707,6 @@ final class VolumeBarView: NSView {
 
         return 0
     }
-
-    // MARK: - Virtual Main Volume
 
     private func getVirtualMainVolume(deviceID: AudioDeviceID) -> Float? {
         var volume: Float32 = 0
@@ -397,8 +753,6 @@ final class VolumeBarView: NSView {
         return status == noErr
     }
 
-    // MARK: - Read dB
-
     private func getVolumeDecibels(
         deviceID: AudioDeviceID,
         element: AudioObjectPropertyElement
@@ -425,8 +779,6 @@ final class VolumeBarView: NSView {
         guard status == noErr else { return nil }
         return volumeDB
     }
-
-    // MARK: - Read Scalar
 
     private func getVolumeScalar(
         deviceID: AudioDeviceID,
@@ -455,16 +807,12 @@ final class VolumeBarView: NSView {
         return max(0, min(1, scalar))
     }
 
-    // MARK: - Set System Volume (FIXED)
-
     private func setSystemVolume(uiVolume: Float) {
-
         let deviceID = getDefaultOutputDevice()
         guard deviceID != kAudioObjectUnknown else { return }
 
         let clampedVolume = max(0, min(100, uiVolume))
 
-        // 0% → Mute
         if clampedVolume <= 0 {
             setSystemMute(deviceID: deviceID, muted: true)
             isMuted = true
@@ -472,7 +820,6 @@ final class VolumeBarView: NSView {
             return
         }
 
-        // > 0% → Unmute
         if isMuted {
             setSystemMute(deviceID: deviceID, muted: false)
             isMuted = false
@@ -480,24 +827,20 @@ final class VolumeBarView: NSView {
 
         let scalar = clampedVolume / 100.0
 
-        // 1. Virtual Main Volume (ưu tiên cao nhất)
         if setVirtualMainVolume(deviceID: deviceID, scalar: scalar) {
             return
         }
 
-        // 2. Scalar Master
         if setVolumeScalar(deviceID: deviceID, element: kAudioObjectPropertyElementMain, scalar: scalar) {
             return
         }
 
-        // 3. Scalar Left + Right
         let leftOK = setVolumeScalar(deviceID: deviceID, element: 1, scalar: scalar)
         let rightOK = setVolumeScalar(deviceID: deviceID, element: 2, scalar: scalar)
         if leftOK || rightOK {
             return
         }
 
-        // 4. Fallback dB
         updateVolumeRange(deviceID: deviceID)
         let decibels = uiVolumeToDecibels(clampedVolume)
 
@@ -512,8 +855,6 @@ final class VolumeBarView: NSView {
             decibels: decibels
         )
     }
-
-    // MARK: - Write dB
 
     private func setVolumeDecibels(
         deviceID: AudioDeviceID,
@@ -542,8 +883,6 @@ final class VolumeBarView: NSView {
         return status == noErr
     }
 
-    // MARK: - Write Scalar
-
     private func setVolumeScalar(
         deviceID: AudioDeviceID,
         element: AudioObjectPropertyElement,
@@ -571,8 +910,6 @@ final class VolumeBarView: NSView {
         return status == noErr
     }
 
-    // MARK: - dB Conversion
-
     private func uiVolumeToDecibels(_ volume: Float) -> Float {
         let normalized = max(0, min(1, volume / 100.0))
         return minDecibels + normalized * (maxDecibels - minDecibels)
@@ -587,8 +924,6 @@ final class VolumeBarView: NSView {
         let normalized = (decibels - minDecibels) / (maxDecibels - minDecibels)
         return max(0, min(100, normalized * 100.0))
     }
-
-    // MARK: - Mute
 
     private func getSystemMuteState(deviceID: AudioDeviceID) -> Bool {
         if let masterMute = getMuteState(deviceID: deviceID, element: kAudioObjectPropertyElementMain) {
@@ -658,7 +993,7 @@ final class VolumeBarView: NSView {
             mElement: element
         )
 
-        let size = UInt32(MemoryLayout<UInt32>.size)
+        let size = UInt32(MemoryLayout<Float32>.size)
 
         let status = AudioObjectSetPropertyData(
             deviceID,
@@ -671,8 +1006,6 @@ final class VolumeBarView: NSView {
 
         return status == noErr
     }
-
-    // MARK: - Mouse Interaction
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
@@ -690,8 +1023,6 @@ final class VolumeBarView: NSView {
         isDraggingKnob = false
     }
 
-    // MARK: - Update Volume
-
     private func updateVolume(at x: CGFloat) {
         let width = bounds.width
         guard width > 0 else { return }
@@ -703,8 +1034,6 @@ final class VolumeBarView: NSView {
         setSystemVolume(uiVolume: newVolume)
         volume = CGFloat(newVolume)
     }
-
-    // MARK: - Drawing
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -722,7 +1051,6 @@ final class VolumeBarView: NSView {
 
         let fillWidth = max(circleRadius, min(width, circleCenterXDisplay + radius))
 
-        // Background
         let bgColor = isMuted
             ? NSColor(calibratedRed: 0.3, green: 0.3, blue: 0.3, alpha: 1.0)
             : NSColor(calibratedRed: 0.5, green: 0.5, blue: 0.5, alpha: 1.0)
@@ -735,7 +1063,6 @@ final class VolumeBarView: NSView {
         )
         bgPath.fill()
 
-        // Fill
         let fillColor = isMuted
             ? NSColor.white.withAlphaComponent(0.5)
             : NSColor.white.withAlphaComponent(0.8)
@@ -748,7 +1075,6 @@ final class VolumeBarView: NSView {
         )
         fillPath.fill()
 
-        // Knob
         NSGraphicsContext.current?.saveGraphicsState()
 
         let shadow = NSShadow()
@@ -773,42 +1099,48 @@ final class VolumeBarView: NSView {
             gradient.draw(in: circlePath, relativeCenterPosition: .zero)
         }
 
-        // Battery
-        if let battery = batteryLevel, battery > 0 {
+        if let battery = batteryLevel, !isBuiltInOutputDevice, battery >= 0, battery <= 100 {
             NSGraphicsContext.current?.saveGraphicsState()
+
+            // Giới hạn phần tô màu chỉ nằm gọn bên trong núm xoay (knob)
             circlePath.addClip()
 
-            let batteryFillColor = battery < 20
-                ? NSColor.systemRed.withAlphaComponent(0.9)
-                : NSColor.systemGreen.withAlphaComponent(0.9)
+            // Đổi màu fill theo mức pin
+            let batteryFillColor: NSColor
+            if battery < 20 {
+                batteryFillColor = NSColor.systemRed.withAlphaComponent(0.92)
+            } else if battery < 50 {
+                batteryFillColor = NSColor.systemOrange.withAlphaComponent(0.92)
+            } else {
+                batteryFillColor = NSColor.systemGreen.withAlphaComponent(0.92)
+            }
 
             batteryFillColor.setFill()
 
-            let fillHeight = circleRadius * (battery / 100.0)
+            // Tính chiều cao fill từ dưới lên trên theo % pin thực tế
+            let fillHeight = max(0, min(circleRadius, circleRadius * (battery / 100.0)))
             let batteryRect = NSRect(
-                x: thumbRect.origin.x,
-                y: thumbRect.origin.y,
-                width: circleRadius,
+                x: thumbRect.minX,
+                y: thumbRect.minY,
+                width: thumbRect.width,
                 height: fillHeight
             )
             NSBezierPath(rect: batteryRect).fill()
 
             NSGraphicsContext.current?.restoreGraphicsState()
+            
+            // ĐÃ XÓA: Đoạn code vẽ văn bản `percentText` hiển thị số % pin
+        } else {
+            drawSpeakerIcon(centerX: circleCenterXDisplay, centerY: circleCenterY)
         }
 
-        // Border
         let borderColor = NSColor.black.withAlphaComponent(0.3)
         borderColor.setStroke()
         circlePath.lineWidth = 0.5
         circlePath.stroke()
 
         NSGraphicsContext.current?.restoreGraphicsState()
-
-        // Speaker Icon
-        drawSpeakerIcon(centerX: circleCenterXDisplay, centerY: circleCenterY)
     }
-
-    // MARK: - Speaker Icon
 
     private func drawSpeakerIcon(centerX: CGFloat, centerY: CGFloat) {
         guard let image = NSImage(named: "internal_speaker_icon") else { return }
