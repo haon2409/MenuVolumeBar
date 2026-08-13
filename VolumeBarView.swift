@@ -1,5 +1,6 @@
 import AppKit
 import CoreAudio
+import AudioToolbox
 
 final class VolumeBarView: NSView {
 
@@ -38,9 +39,6 @@ final class VolumeBarView: NSView {
     private var maxDecibels: Float = 0.0
 
     /// Loa tích hợp MacBook.
-    ///
-    /// Built-in output nên dùng scalar để % khớp với
-    /// volume mà macOS hiển thị.
     private var isBuiltInOutputDevice = false
     
     /// Biến lưu trữ Listener
@@ -87,7 +85,6 @@ final class VolumeBarView: NSView {
     // MARK: - Audio Listeners
 
     private func setupListeners() {
-        // Lắng nghe sự kiện thay đổi thiết bị mặc định (VD: cắm/rút tai nghe)
         var deviceAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -110,7 +107,6 @@ final class VolumeBarView: NSView {
             )
         }
 
-        // Lắng nghe âm lượng của thiết bị hiện tại
         updateVolumeListener()
     }
 
@@ -129,18 +125,18 @@ final class VolumeBarView: NSView {
 
         guard let block = volumeListenerBlock else { return }
 
-        // Các thuộc tính cần theo dõi: Mức % (Scalar), Mức dB, Trạng thái Mute
         let selectors: [AudioObjectPropertySelector] = [
             kAudioDevicePropertyVolumeScalar,
             kAudioDevicePropertyVolumeDecibels,
-            kAudioDevicePropertyMute
+            kAudioDevicePropertyMute,
+            kAudioHardwareServiceDeviceProperty_VirtualMainVolume
         ]
 
         for selector in selectors {
             var address = AudioObjectPropertyAddress(
                 mSelector: selector,
                 mScope: kAudioDevicePropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementWildcard // Bắt cả Left, Right và Master
+                mElement: kAudioObjectPropertyElementWildcard
             )
             AudioObjectAddPropertyListenerBlock(deviceID, &address, DispatchQueue.main, block)
         }
@@ -152,7 +148,8 @@ final class VolumeBarView: NSView {
         let selectors: [AudioObjectPropertySelector] = [
             kAudioDevicePropertyVolumeScalar,
             kAudioDevicePropertyVolumeDecibels,
-            kAudioDevicePropertyMute
+            kAudioDevicePropertyMute,
+            kAudioHardwareServiceDeviceProperty_VirtualMainVolume
         ]
         
         for selector in selectors {
@@ -172,9 +169,7 @@ final class VolumeBarView: NSView {
     private func getDefaultOutputDevice() -> AudioDeviceID {
         var deviceID = AudioDeviceID(0)
 
-        var size = UInt32(
-            MemoryLayout<AudioDeviceID>.size
-        )
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
 
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -210,35 +205,21 @@ final class VolumeBarView: NSView {
             return
         }
 
-        updateOutputDeviceType(
-            deviceID: deviceID
-        )
+        updateOutputDeviceType(deviceID: deviceID)
+        updateVolumeRange(deviceID: deviceID)
 
-        updateVolumeRange(
-            deviceID: deviceID
-        )
-
-        let currentVolume = getSystemVolume(
-            deviceID: deviceID
-        )
-
+        let currentVolume = getSystemVolume(deviceID: deviceID)
         volume = CGFloat(currentVolume)
 
-        isMuted = getSystemMuteState(
-            deviceID: deviceID
-        )
+        isMuted = getSystemMuteState(deviceID: deviceID)
     }
 
     // MARK: - Output Device Type
 
-    private func updateOutputDeviceType(
-        deviceID: AudioDeviceID
-    ) {
+    private func updateOutputDeviceType(deviceID: AudioDeviceID) {
         var transportType = UInt32(0)
 
-        var size = UInt32(
-            MemoryLayout<UInt32>.size
-        )
+        var size = UInt32(MemoryLayout<UInt32>.size)
 
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyTransportType,
@@ -260,8 +241,7 @@ final class VolumeBarView: NSView {
             return
         }
 
-        isBuiltInOutputDevice =
-            transportType == kAudioDeviceTransportTypeBuiltIn
+        isBuiltInOutputDevice = transportType == kAudioDeviceTransportTypeBuiltIn
     }
 
     // MARK: - Volume Range
@@ -271,40 +251,25 @@ final class VolumeBarView: NSView {
         let maximum: Float64
     }
 
-    private func updateVolumeRange(
-        deviceID: AudioDeviceID
-    ) {
-        // Left
-        if let range = getVolumeDecibelRange(
-            deviceID: deviceID,
-            element: 1
-        ) {
+    private func updateVolumeRange(deviceID: AudioDeviceID) {
+        if let range = getVolumeDecibelRange(deviceID: deviceID, element: 1) {
             minDecibels = Float(range.minimum)
             maxDecibels = Float(range.maximum)
             return
         }
 
-        // Right
-        if let range = getVolumeDecibelRange(
-            deviceID: deviceID,
-            element: 2
-        ) {
+        if let range = getVolumeDecibelRange(deviceID: deviceID, element: 2) {
             minDecibels = Float(range.minimum)
             maxDecibels = Float(range.maximum)
             return
         }
 
-        // Master
-        if let range = getVolumeDecibelRange(
-            deviceID: deviceID,
-            element: kAudioObjectPropertyElementMain
-        ) {
+        if let range = getVolumeDecibelRange(deviceID: deviceID, element: kAudioObjectPropertyElementMain) {
             minDecibels = Float(range.minimum)
             maxDecibels = Float(range.maximum)
             return
         }
 
-        // Fallback
         minDecibels = -96.0
         maxDecibels = 0.0
     }
@@ -315,10 +280,7 @@ final class VolumeBarView: NSView {
     ) -> VolumeDecibelRange? {
 
         var range = AudioValueRange()
-
-        var size = UInt32(
-            MemoryLayout<AudioValueRange>.size
-        )
+        var size = UInt32(MemoryLayout<AudioValueRange>.size)
 
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyVolumeRangeDecibels,
@@ -335,134 +297,104 @@ final class VolumeBarView: NSView {
             &range
         )
 
-        guard status == noErr else {
-            return nil
-        }
+        guard status == noErr else { return nil }
+        guard range.mMinimum < range.mMaximum else { return nil }
 
-        guard range.mMinimum < range.mMaximum else {
-            return nil
-        }
-
-        return VolumeDecibelRange(
-            minimum: range.mMinimum,
-            maximum: range.mMaximum
-        )
+        return VolumeDecibelRange(minimum: range.mMinimum, maximum: range.mMaximum)
     }
 
-    // MARK: - Read System Volume
+    // MARK: - Read System Volume (FIXED)
 
-    private func getSystemVolume(
-        deviceID: AudioDeviceID
-    ) -> Float {
+    private func getSystemVolume(deviceID: AudioDeviceID) -> Float {
 
-        // =================================================
-        // BUILT-IN MACBOOK SPEAKER
-        // =================================================
-
-        if isBuiltInOutputDevice {
-
-            if let scalar = getVolumeScalar(
-                deviceID: deviceID,
-                element: kAudioObjectPropertyElementMain
-            ) {
-                return scalar * 100.0
-            }
-
-            if let scalar = getVolumeScalar(
-                deviceID: deviceID,
-                element: 1
-            ) {
-                return scalar * 100.0
-            }
+        // 1. Ưu tiên Virtual Main Volume (ổn định nhất với AirPods / Bluetooth)
+        if let virtual = getVirtualMainVolume(deviceID: deviceID) {
+            return virtual * 100.0
         }
 
-        // =================================================
-        // HEADPHONES / EXTERNAL OUTPUT
-        // =================================================
-
-        let leftDB = getVolumeDecibels(
-            deviceID: deviceID,
-            element: 1
-        )
-
-        let rightDB = getVolumeDecibels(
-            deviceID: deviceID,
-            element: 2
-        )
-
-        if let leftDB, let rightDB {
-            let effectiveDB = min(
-                leftDB,
-                rightDB
-            )
-
-            return decibelsToUIVolume(
-                effectiveDB
-            )
-        }
-
-        if let leftDB {
-            return decibelsToUIVolume(
-                leftDB
-            )
-        }
-
-        if let rightDB {
-            return decibelsToUIVolume(
-                rightDB
-            )
-        }
-
-        // =================================================
-        // MASTER dB
-        // =================================================
-
-        if let masterDB = getVolumeDecibels(
-            deviceID: deviceID,
-            element: kAudioObjectPropertyElementMain
-        ) {
-            return decibelsToUIVolume(
-                masterDB
-            )
-        }
-
-        // =================================================
-        // FALLBACK SCALAR
-        // =================================================
-
-        if let scalar = getVolumeScalar(
-            deviceID: deviceID,
-            element: kAudioObjectPropertyElementMain
-        ) {
+        // 2. Scalar Master
+        if let scalar = getVolumeScalar(deviceID: deviceID, element: kAudioObjectPropertyElementMain) {
             return scalar * 100.0
         }
 
-        let leftScalar = getVolumeScalar(
-            deviceID: deviceID,
-            element: 1
-        )
-
-        let rightScalar = getVolumeScalar(
-            deviceID: deviceID,
-            element: 2
-        )
-
-        if let leftScalar, let rightScalar {
-            return min(
-                leftScalar,
-                rightScalar
-            ) * 100.0
+        // 3. Scalar Left / Right
+        if let left = getVolumeScalar(deviceID: deviceID, element: 1),
+           let right = getVolumeScalar(deviceID: deviceID, element: 2) {
+            return min(left, right) * 100.0
+        }
+        if let left = getVolumeScalar(deviceID: deviceID, element: 1) {
+            return left * 100.0
+        }
+        if let right = getVolumeScalar(deviceID: deviceID, element: 2) {
+            return right * 100.0
         }
 
-        if let leftScalar {
-            return leftScalar * 100.0
+        // 4. Fallback dB (chỉ khi Scalar không có)
+        let leftDB = getVolumeDecibels(deviceID: deviceID, element: 1)
+        let rightDB = getVolumeDecibels(deviceID: deviceID, element: 2)
+
+        if let leftDB, let rightDB {
+            return decibelsToUIVolume(min(leftDB, rightDB))
+        }
+        if let leftDB {
+            return decibelsToUIVolume(leftDB)
+        }
+        if let rightDB {
+            return decibelsToUIVolume(rightDB)
         }
 
-        if let rightScalar {
-            return rightScalar * 100.0
+        if let masterDB = getVolumeDecibels(deviceID: deviceID, element: kAudioObjectPropertyElementMain) {
+            return decibelsToUIVolume(masterDB)
         }
 
         return 0
+    }
+
+    // MARK: - Virtual Main Volume
+
+    private func getVirtualMainVolume(deviceID: AudioDeviceID) -> Float? {
+        var volume: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        let status = AudioObjectGetPropertyData(
+            deviceID,
+            &address,
+            0,
+            nil,
+            &size,
+            &volume
+        )
+
+        guard status == noErr else { return nil }
+        return max(0, min(1, volume))
+    }
+
+    private func setVirtualMainVolume(deviceID: AudioDeviceID, scalar: Float) -> Bool {
+        var value = Float32(max(0, min(1, scalar)))
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        let size = UInt32(MemoryLayout<Float32>.size)
+
+        let status = AudioObjectSetPropertyData(
+            deviceID,
+            &address,
+            0,
+            nil,
+            size,
+            &value
+        )
+
+        return status == noErr
     }
 
     // MARK: - Read dB
@@ -473,10 +405,7 @@ final class VolumeBarView: NSView {
     ) -> Float? {
 
         var volumeDB = Float32(0)
-
-        var size = UInt32(
-            MemoryLayout<Float32>.size
-        )
+        var size = UInt32(MemoryLayout<Float32>.size)
 
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyVolumeDecibels,
@@ -493,10 +422,7 @@ final class VolumeBarView: NSView {
             &volumeDB
         )
 
-        guard status == noErr else {
-            return nil
-        }
-
+        guard status == noErr else { return nil }
         return volumeDB
     }
 
@@ -508,10 +434,7 @@ final class VolumeBarView: NSView {
     ) -> Float? {
 
         var scalar = Float32(0)
-
-        var size = UInt32(
-            MemoryLayout<Float32>.size
-        )
+        var size = UInt32(MemoryLayout<Float32>.size)
 
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyVolumeScalar,
@@ -528,177 +451,65 @@ final class VolumeBarView: NSView {
             &scalar
         )
 
-        guard status == noErr else {
-            return nil
-        }
-
-        return max(
-            0,
-            min(1, scalar)
-        )
+        guard status == noErr else { return nil }
+        return max(0, min(1, scalar))
     }
 
-    // MARK: - Set System Volume
+    // MARK: - Set System Volume (FIXED)
 
-    private func setSystemVolume(
-        uiVolume: Float
-    ) {
+    private func setSystemVolume(uiVolume: Float) {
 
         let deviceID = getDefaultOutputDevice()
+        guard deviceID != kAudioObjectUnknown else { return }
 
-        guard deviceID != kAudioObjectUnknown else {
-            return
-        }
+        let clampedVolume = max(0, min(100, uiVolume))
 
-        let clampedVolume = max(
-            0,
-            min(100, uiVolume)
-        )
-
-        // =================================================
-        // 0%
-        // =================================================
-
+        // 0% → Mute
         if clampedVolume <= 0 {
-
-            setSystemMute(
-                deviceID: deviceID,
-                muted: true
-            )
-
+            setSystemMute(deviceID: deviceID, muted: true)
             isMuted = true
             volume = 0
-
             return
         }
 
-        // =================================================
-        // > 0% → UNMUTE
-        // =================================================
-
+        // > 0% → Unmute
         if isMuted {
-
-            setSystemMute(
-                deviceID: deviceID,
-                muted: false
-            )
-
+            setSystemMute(deviceID: deviceID, muted: false)
             isMuted = false
         }
 
-        // =================================================
-        // BUILT-IN MACBOOK SPEAKER
-        // =================================================
+        let scalar = clampedVolume / 100.0
 
-        if isBuiltInOutputDevice {
-
-            let scalar =
-                clampedVolume / 100.0
-
-            // Master
-            if setVolumeScalar(
-                deviceID: deviceID,
-                element: kAudioObjectPropertyElementMain,
-                scalar: scalar
-            ) {
-                return
-            }
-
-            // Left
-            if setVolumeScalar(
-                deviceID: deviceID,
-                element: 1,
-                scalar: scalar
-            ) {
-                return
-            }
-
-            // Right
-            _ = setVolumeScalar(
-                deviceID: deviceID,
-                element: 2,
-                scalar: scalar
-            )
-
+        // 1. Virtual Main Volume (ưu tiên cao nhất)
+        if setVirtualMainVolume(deviceID: deviceID, scalar: scalar) {
             return
         }
 
-        // =================================================
-        // HEADPHONES / EXTERNAL OUTPUT
-        // =================================================
-
-        updateVolumeRange(
-            deviceID: deviceID
-        )
-
-        let decibels =
-            uiVolumeToDecibels(
-                clampedVolume
-            )
-
-        // -------------------------------------------------
-        // LEFT + RIGHT
-        // -------------------------------------------------
-
-        let leftSuccess =
-            setVolumeDecibels(
-                deviceID: deviceID,
-                element: 1,
-                decibels: decibels
-            )
-
-        let rightSuccess =
-            setVolumeDecibels(
-                deviceID: deviceID,
-                element: 2,
-                decibels: decibels
-            )
-
-        if leftSuccess && rightSuccess {
+        // 2. Scalar Master
+        if setVolumeScalar(deviceID: deviceID, element: kAudioObjectPropertyElementMain, scalar: scalar) {
             return
         }
 
-        // -------------------------------------------------
-        // MASTER
-        // -------------------------------------------------
+        // 3. Scalar Left + Right
+        let leftOK = setVolumeScalar(deviceID: deviceID, element: 1, scalar: scalar)
+        let rightOK = setVolumeScalar(deviceID: deviceID, element: 2, scalar: scalar)
+        if leftOK || rightOK {
+            return
+        }
 
-        if setVolumeDecibels(
+        // 4. Fallback dB
+        updateVolumeRange(deviceID: deviceID)
+        let decibels = uiVolumeToDecibels(clampedVolume)
+
+        let leftDB = setVolumeDecibels(deviceID: deviceID, element: 1, decibels: decibels)
+        let rightDB = setVolumeDecibels(deviceID: deviceID, element: 2, decibels: decibels)
+
+        if leftDB && rightDB { return }
+
+        _ = setVolumeDecibels(
             deviceID: deviceID,
             element: kAudioObjectPropertyElementMain,
             decibels: decibels
-        ) {
-            return
-        }
-
-        // -------------------------------------------------
-        // FALLBACK SCALAR
-        // -------------------------------------------------
-
-        let scalar =
-            clampedVolume / 100.0
-
-        let leftScalarSuccess =
-            setVolumeScalar(
-                deviceID: deviceID,
-                element: 1,
-                scalar: scalar
-            )
-
-        let rightScalarSuccess =
-            setVolumeScalar(
-                deviceID: deviceID,
-                element: 2,
-                scalar: scalar
-            )
-
-        if leftScalarSuccess || rightScalarSuccess {
-            return
-        }
-
-        _ = setVolumeScalar(
-            deviceID: deviceID,
-            element: kAudioObjectPropertyElementMain,
-            scalar: scalar
         )
     }
 
@@ -711,16 +522,13 @@ final class VolumeBarView: NSView {
     ) -> Bool {
 
         var volumeDB = Float32(decibels)
-
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyVolumeDecibels,
             mScope: kAudioDevicePropertyScopeOutput,
             mElement: element
         )
 
-        let size = UInt32(
-            MemoryLayout<Float32>.size
-        )
+        let size = UInt32(MemoryLayout<Float32>.size)
 
         let status = AudioObjectSetPropertyData(
             deviceID,
@@ -742,22 +550,14 @@ final class VolumeBarView: NSView {
         scalar: Float
     ) -> Bool {
 
-        var value = Float32(
-            max(
-                0,
-                min(1, scalar)
-            )
-        )
-
+        var value = Float32(max(0, min(1, scalar)))
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyVolumeScalar,
             mScope: kAudioDevicePropertyScopeOutput,
             mElement: element
         )
 
-        let size = UInt32(
-            MemoryLayout<Float32>.size
-        )
+        let size = UInt32(MemoryLayout<Float32>.size)
 
         let status = AudioObjectSetPropertyData(
             deviceID,
@@ -773,80 +573,33 @@ final class VolumeBarView: NSView {
 
     // MARK: - dB Conversion
 
-    private func uiVolumeToDecibels(
-        _ volume: Float
-    ) -> Float {
-
-        let normalized = max(
-            0,
-            min(
-                1,
-                volume / 100.0
-            )
-        )
-
-        return minDecibels
-            + normalized * (
-                maxDecibels - minDecibels
-            )
+    private func uiVolumeToDecibels(_ volume: Float) -> Float {
+        let normalized = max(0, min(1, volume / 100.0))
+        return minDecibels + normalized * (maxDecibels - minDecibels)
     }
 
-    private func decibelsToUIVolume(
-        _ decibels: Float
-    ) -> Float {
+    private func decibelsToUIVolume(_ decibels: Float) -> Float {
+        guard maxDecibels > minDecibels else { return 0 }
 
-        guard maxDecibels > minDecibels else {
-            return 0
-        }
+        if decibels <= minDecibels { return 0 }
+        if decibels >= maxDecibels { return 100 }
 
-        if decibels <= minDecibels {
-            return 0
-        }
-
-        if decibels >= maxDecibels {
-            return 100
-        }
-
-        let normalized =
-            (decibels - minDecibels)
-            / (maxDecibels - minDecibels)
-
-        return max(
-            0,
-            min(
-                100,
-                normalized * 100.0
-            )
-        )
+        let normalized = (decibels - minDecibels) / (maxDecibels - minDecibels)
+        return max(0, min(100, normalized * 100.0))
     }
 
     // MARK: - Mute
 
-    private func getSystemMuteState(
-        deviceID: AudioDeviceID
-    ) -> Bool {
-
-        if let masterMute = getMuteState(
-            deviceID: deviceID,
-            element: kAudioObjectPropertyElementMain
-        ) {
+    private func getSystemMuteState(deviceID: AudioDeviceID) -> Bool {
+        if let masterMute = getMuteState(deviceID: deviceID, element: kAudioObjectPropertyElementMain) {
             return masterMute
         }
-
-        if let leftMute = getMuteState(
-            deviceID: deviceID,
-            element: 1
-        ) {
+        if let leftMute = getMuteState(deviceID: deviceID, element: 1) {
             return leftMute
         }
-
-        if let rightMute = getMuteState(
-            deviceID: deviceID,
-            element: 2
-        ) {
+        if let rightMute = getMuteState(deviceID: deviceID, element: 2) {
             return rightMute
         }
-
         return false
     }
 
@@ -856,10 +609,7 @@ final class VolumeBarView: NSView {
     ) -> Bool? {
 
         var muted = UInt32(0)
-
-        var size = UInt32(
-            MemoryLayout<UInt32>.size
-        )
+        var size = UInt32(MemoryLayout<UInt32>.size)
 
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
@@ -876,52 +626,23 @@ final class VolumeBarView: NSView {
             &muted
         )
 
-        guard status == noErr else {
-            return nil
-        }
-
+        guard status == noErr else { return nil }
         return muted != 0
     }
 
-    private func setSystemMute(
-        deviceID: AudioDeviceID,
-        muted: Bool
-    ) {
-
+    private func setSystemMute(deviceID: AudioDeviceID, muted: Bool) {
         if isBuiltInOutputDevice {
-
-            if setMuteState(
-                deviceID: deviceID,
-                element: kAudioObjectPropertyElementMain,
-                muted: muted
-            ) {
+            if setMuteState(deviceID: deviceID, element: kAudioObjectPropertyElementMain, muted: muted) {
                 return
             }
         }
 
-        let leftSuccess =
-            setMuteState(
-                deviceID: deviceID,
-                element: 1,
-                muted: muted
-            )
+        let leftSuccess = setMuteState(deviceID: deviceID, element: 1, muted: muted)
+        let rightSuccess = setMuteState(deviceID: deviceID, element: 2, muted: muted)
 
-        let rightSuccess =
-            setMuteState(
-                deviceID: deviceID,
-                element: 2,
-                muted: muted
-            )
+        if leftSuccess || rightSuccess { return }
 
-        if leftSuccess || rightSuccess {
-            return
-        }
-
-        _ = setMuteState(
-            deviceID: deviceID,
-            element: kAudioObjectPropertyElementMain,
-            muted: muted
-        )
+        _ = setMuteState(deviceID: deviceID, element: kAudioObjectPropertyElementMain, muted: muted)
     }
 
     private func setMuteState(
@@ -930,20 +651,14 @@ final class VolumeBarView: NSView {
         muted: Bool
     ) -> Bool {
 
-        var muteValue =
-            muted
-            ? UInt32(1)
-            : UInt32(0)
-
+        var muteValue = muted ? UInt32(1) : UInt32(0)
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
             mScope: kAudioDevicePropertyScopeOutput,
             mElement: element
         )
 
-        let size = UInt32(
-            MemoryLayout<UInt32>.size
-        )
+        let size = UInt32(MemoryLayout<UInt32>.size)
 
         let status = AudioObjectSetPropertyData(
             deviceID,
@@ -959,208 +674,87 @@ final class VolumeBarView: NSView {
 
     // MARK: - Mouse Interaction
 
-    override func mouseDown(
-        with event: NSEvent
-    ) {
-
-        let point = convert(
-            event.locationInWindow,
-            from: nil
-        )
-
-        updateVolume(
-            at: point.x
-        )
-
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        updateVolume(at: point.x)
         isDraggingKnob = true
     }
 
-    override func mouseDragged(
-        with event: NSEvent
-    ) {
-
-        guard isDraggingKnob else {
-            return
-        }
-
-        let point = convert(
-            event.locationInWindow,
-            from: nil
-        )
-
-        updateVolume(
-            at: point.x
-        )
+    override func mouseDragged(with event: NSEvent) {
+        guard isDraggingKnob else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        updateVolume(at: point.x)
     }
 
-    override func mouseUp(
-        with event: NSEvent
-    ) {
-
+    override func mouseUp(with event: NSEvent) {
         isDraggingKnob = false
     }
 
     // MARK: - Update Volume
 
-    private func updateVolume(
-        at x: CGFloat
-    ) {
-
+    private func updateVolume(at x: CGFloat) {
         let width = bounds.width
+        guard width > 0 else { return }
 
-        guard width > 0 else {
-            return
-        }
+        let clampedX = max(0, min(width, x))
+        let normalized = clampedX / width
+        let newVolume = Float(normalized * 100.0)
 
-        let clampedX = max(
-            0,
-            min(
-                width,
-                x
-            )
-        )
-
-        let normalized =
-            clampedX / width
-
-        let newVolume = Float(
-            normalized * 100.0
-        )
-
-        setSystemVolume(
-            uiVolume: newVolume
-        )
-
-        volume = CGFloat(
-            newVolume
-        )
+        setSystemVolume(uiVolume: newVolume)
+        volume = CGFloat(newVolume)
     }
 
     // MARK: - Drawing
 
-    override func draw(
-        _ dirtyRect: NSRect
-    ) {
-
-        super.draw(
-            dirtyRect
-        )
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
 
         let width = bounds.width
         let height = bounds.height
-
-        guard width > 0, height > 0 else {
-            return
-        }
+        guard width > 0, height > 0 else { return }
 
         circleRadius = height
+        let radius = circleRadius / 2
 
-        let radius =
-            circleRadius / 2
+        let circleCenterX = (volume / 100.0) * width
+        let circleCenterXDisplay = max(radius, min(width - radius, circleCenterX))
+        let circleCenterY = height / 2
 
-        // -------------------------------------------------
-        // Knob Position
-        // -------------------------------------------------
+        let fillWidth = max(circleRadius, min(width, circleCenterXDisplay + radius))
 
-        let circleCenterX =
-            (volume / 100.0) * width
-
-        let circleCenterXDisplay =
-            max(
-                radius,
-                min(
-                    width - radius,
-                    circleCenterX
-                )
-            )
-
-        let circleCenterY =
-            height / 2
-
-        let fillWidth =
-            max(
-                circleRadius,
-                min(
-                    width,
-                    circleCenterXDisplay + radius
-                )
-            )
-
-        // -------------------------------------------------
         // Background
-        // -------------------------------------------------
-
         let bgColor = isMuted
-            ? NSColor(
-                calibratedRed: 0.3,
-                green: 0.3,
-                blue: 0.3,
-                alpha: 1.0
-            )
-            : NSColor(
-                calibratedRed: 0.5,
-                green: 0.5,
-                blue: 0.5,
-                alpha: 1.0
-            )
+            ? NSColor(calibratedRed: 0.3, green: 0.3, blue: 0.3, alpha: 1.0)
+            : NSColor(calibratedRed: 0.5, green: 0.5, blue: 0.5, alpha: 1.0)
 
         bgColor.setFill()
-
         let bgPath = NSBezierPath(
-            roundedRect: NSRect(
-                x: 0,
-                y: 0,
-                width: width,
-                height: height
-            ),
+            roundedRect: NSRect(x: 0, y: 0, width: width, height: height),
             xRadius: radius,
             yRadius: radius
         )
-
         bgPath.fill()
 
-        // -------------------------------------------------
         // Fill
-        // -------------------------------------------------
-
         let fillColor = isMuted
             ? NSColor.white.withAlphaComponent(0.5)
             : NSColor.white.withAlphaComponent(0.8)
 
         fillColor.setFill()
-
         let fillPath = NSBezierPath(
-            roundedRect: NSRect(
-                x: 0,
-                y: 0,
-                width: fillWidth,
-                height: height
-            ),
+            roundedRect: NSRect(x: 0, y: 0, width: fillWidth, height: height),
             xRadius: radius,
             yRadius: radius
         )
-
         fillPath.fill()
 
-        // -------------------------------------------------
         // Knob
-        // -------------------------------------------------
-
         NSGraphicsContext.current?.saveGraphicsState()
 
         let shadow = NSShadow()
-
-        shadow.shadowOffset =
-            NSSize(
-                width: 0,
-                height: -1
-            )
-
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
         shadow.shadowBlurRadius = 2
-
-        shadow.shadowColor =
-            NSColor.black.withAlphaComponent(0.2)
-
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.2)
         shadow.set()
 
         let thumbRect = NSRect(
@@ -1170,114 +764,56 @@ final class VolumeBarView: NSView {
             height: circleRadius
         )
 
-        let circlePath =
-            NSBezierPath(
-                ovalIn: thumbRect
-            )
+        let circlePath = NSBezierPath(ovalIn: thumbRect)
 
-        // -------------------------------------------------
-        // Gradient
-        // -------------------------------------------------
+        let gradientStart = (isMuted || volume == 0) ? NSColor.lightGray : NSColor.white.withAlphaComponent(0.8)
+        let gradientEnd = (isMuted || volume == 0) ? NSColor.lightGray.withAlphaComponent(0.6) : NSColor.white.withAlphaComponent(0.6)
 
-        let gradientStart =
-            (isMuted || volume == 0)
-            ? NSColor.lightGray
-            : NSColor.white.withAlphaComponent(0.8)
-
-        let gradientEnd =
-            (isMuted || volume == 0)
-            ? NSColor.lightGray.withAlphaComponent(0.6)
-            : NSColor.white.withAlphaComponent(0.6)
-
-        if let gradient = NSGradient(
-            starting: gradientStart,
-            ending: gradientEnd
-        ) {
-
-            gradient.draw(
-                in: circlePath,
-                relativeCenterPosition: .zero
-            )
+        if let gradient = NSGradient(starting: gradientStart, ending: gradientEnd) {
+            gradient.draw(in: circlePath, relativeCenterPosition: .zero)
         }
 
-        // -------------------------------------------------
         // Battery
-        // -------------------------------------------------
-
-        if let battery = batteryLevel,
-           battery > 0 {
-
+        if let battery = batteryLevel, battery > 0 {
             NSGraphicsContext.current?.saveGraphicsState()
-
             circlePath.addClip()
 
-            let batteryFillColor =
-                battery < 20
+            let batteryFillColor = battery < 20
                 ? NSColor.systemRed.withAlphaComponent(0.9)
                 : NSColor.systemGreen.withAlphaComponent(0.9)
 
             batteryFillColor.setFill()
 
-            let fillHeight =
-                circleRadius * (
-                    battery / 100.0
-                )
-
+            let fillHeight = circleRadius * (battery / 100.0)
             let batteryRect = NSRect(
                 x: thumbRect.origin.x,
                 y: thumbRect.origin.y,
                 width: circleRadius,
                 height: fillHeight
             )
-
-            NSBezierPath(
-                rect: batteryRect
-            ).fill()
+            NSBezierPath(rect: batteryRect).fill()
 
             NSGraphicsContext.current?.restoreGraphicsState()
         }
 
-        // -------------------------------------------------
         // Border
-        // -------------------------------------------------
-
-        let borderColor =
-            NSColor.black.withAlphaComponent(0.3)
-
+        let borderColor = NSColor.black.withAlphaComponent(0.3)
         borderColor.setStroke()
-
         circlePath.lineWidth = 0.5
-
         circlePath.stroke()
 
         NSGraphicsContext.current?.restoreGraphicsState()
 
-        // -------------------------------------------------
         // Speaker Icon
-        // -------------------------------------------------
-
-        drawSpeakerIcon(
-            centerX: circleCenterXDisplay,
-            centerY: circleCenterY
-        )
+        drawSpeakerIcon(centerX: circleCenterXDisplay, centerY: circleCenterY)
     }
 
     // MARK: - Speaker Icon
 
-    private func drawSpeakerIcon(
-        centerX: CGFloat,
-        centerY: CGFloat
-    ) {
+    private func drawSpeakerIcon(centerX: CGFloat, centerY: CGFloat) {
+        guard let image = NSImage(named: "internal_speaker_icon") else { return }
 
-        guard let image = NSImage(
-            named: "internal_speaker_icon"
-        ) else {
-            return
-        }
-
-        let imageSize =
-            circleRadius * 0.8
-
+        let imageSize = circleRadius * 0.8
         let imageRect = NSRect(
             x: centerX - imageSize / 2,
             y: centerY - imageSize / 2,
@@ -1287,10 +823,7 @@ final class VolumeBarView: NSView {
 
         image.draw(
             in: imageRect,
-            from: NSRect(
-                origin: .zero,
-                size: image.size
-            ),
+            from: NSRect(origin: .zero, size: image.size),
             operation: .sourceOver,
             fraction: 1.0
         )
