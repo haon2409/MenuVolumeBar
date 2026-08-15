@@ -7,17 +7,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var volumeView: VolumeBarView!
 
     func applicationDidFinishLaunching(_ aNotification: Notification) {
-        // Khởi tạo Status Item trên thanh menu
-        statusItem = NSStatusBar.system.statusItem(withLength: 100)
+        // Cập nhật chiều dài statusItem thành 90
+        statusItem = NSStatusBar.system.statusItem(withLength: 90)
                 
-        // Tăng chiều cao từ 24 lên 32 hoặc 36 (tùy thuộc vào kích thước thực tế của bản gốc)
-        volumeView = VolumeBarView(frame: NSRect(x: 0, y: 0, width: 140, height: 36))
+        // Cập nhật width của view đồng bộ ở mức 90
+        volumeView = VolumeBarView(frame: NSRect(x: 0, y: 0, width: 90, height: 36))
         
-        // Gắn view vào Status Item[cite: 6]
+        // Cụm AutoLayout giữ nguyên
         if let button = statusItem.button {
             button.addSubview(volumeView)
             
-            // Căn chỉnh constraint để view lấp đầy button
             volumeView.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
                 volumeView.leadingAnchor.constraint(equalTo: button.leadingAnchor),
